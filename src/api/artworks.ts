@@ -1,5 +1,9 @@
 const ARTWORKS_URL = 'https://openaccess-api.clevelandart.org/api/artworks/'
 const REQUEST_TIMEOUT_MS = 60_000
+/** The most cards to show at once. */
+export const PAGE_SIZE = 20
+// The API also searches descriptions, so ask for extra results to filter.
+export const SEARCH_LIMIT = 100
 
 interface ApiCreator {
   /** For example "workshop of", or "and" to link to the previous creator. */
@@ -26,6 +30,12 @@ export interface Artwork {
   imageUrl: string | null
   /** Width divided by height, when the API knows the image size. */
   aspectRatio: number | null
+}
+
+export interface PaintingsResult {
+  artworks: Artwork[]
+  /** False when a search has more API results than one request can check. */
+  isComplete: boolean
 }
 
 function formatArtists(creators: ApiCreator[]): string {
@@ -57,13 +67,68 @@ function toArtwork(item: ApiArtwork): Artwork {
   }
 }
 
-export async function fetchPaintings(signal: AbortSignal): Promise<Artwork[]> {
+// Straight and curly apostrophes, and similar marks used in transliteration.
+const APOSTROPHES = /['‘’‛`´′\u02B9-\u02BF]/g
+
+/** Letters that Unicode does not split into a base letter and an accent. */
+const PLAIN_LETTERS: Record<string, string> = {
+  ø: 'o',
+  ł: 'l',
+  đ: 'd',
+  ð: 'd',
+  þ: 'th',
+  æ: 'ae',
+  œ: 'oe',
+  ß: 'ss',
+  ı: 'i',
+}
+
+/** Splits text into plain lowercase words. Use it only to compare texts. */
+function toWords(text: string): string[] {
+  return (
+    text
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/\p{M}/gu, '')
+      .replace(/[øłđðþæœßı]/g, (letter) => PLAIN_LETTERS[letter])
+      .match(/[\p{L}\p{N}]+/gu) ?? []
+  )
+}
+
+/** Checks that every query word starts a word of the title or the artist. */
+function matchesQuery(item: ApiArtwork, query: string): boolean {
+  // Compare museum data only, not the fallback texts that toArtwork adds.
+  const text = `${item.title ?? ''} ${formatArtists(item.creators ?? [])}`
+  const queryWords = toWords(query.replace(APOSTROPHES, ''))
+  // "O'Keeffe" must match both "okeeffe" and "keeffe".
+  const artworkWords = [
+    ...toWords(text.replace(APOSTROPHES, '')),
+    ...toWords(text.replace(APOSTROPHES, ' ')),
+  ]
+  return (
+    queryWords.length > 0 &&
+    queryWords.every((queryWord) =>
+      artworkWords.some((word) => word.startsWith(queryWord)),
+    )
+  )
+}
+
+/**
+ * Loads the first paintings of the catalog. With a query, searches the whole
+ * collection instead and returns the matches among the first API results,
+ * possibly none.
+ */
+export async function fetchPaintings(
+  signal: AbortSignal,
+  query?: string,
+): Promise<PaintingsResult> {
   const params = new URLSearchParams({
     type: 'Painting',
     has_image: '1',
-    limit: '20',
+    limit: String(query ? SEARCH_LIMIT : PAGE_SIZE),
     fields: 'id,title,creators,creation_date,images',
   })
+  if (query) params.set('q', query)
   const response = await fetch(`${ARTWORKS_URL}?${params}`, {
     // The API sometimes hangs, so give up and let the user retry.
     signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
@@ -71,9 +136,18 @@ export async function fetchPaintings(signal: AbortSignal): Promise<Artwork[]> {
   if (!response.ok) {
     throw new Error(`Artworks request failed with status ${response.status}`)
   }
-  const { data } = (await response.json()) as { data: ApiArtwork[] }
+  const { info, data } = (await response.json()) as {
+    info: { total: number }
+    data: ApiArtwork[]
+  }
+  if (query) {
+    return {
+      artworks: data.filter((item) => matchesQuery(item, query)).map(toArtwork),
+      isComplete: info.total <= data.length,
+    }
+  }
   if (data.length === 0) {
     throw new Error('Artworks request returned no paintings')
   }
-  return data.map(toArtwork)
+  return { artworks: data.map(toArtwork), isComplete: true }
 }

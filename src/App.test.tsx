@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, test, vi } from 'vitest'
 import App from './App'
@@ -23,8 +23,8 @@ function painting(id: number, overrides = {}) {
   }
 }
 
-function apiResponse(data: unknown[]) {
-  return Response.json({ data })
+function apiResponse(data: unknown[], total = data.length) {
+  return Response.json({ info: { total }, data })
 }
 
 test('requests twenty paintings from the API', async () => {
@@ -187,4 +187,215 @@ test('does not force a ratio on an image of unknown size', async () => {
 
   const image = await screen.findByAltText('Painting 1')
   expect(image.style.aspectRatio).toBe('')
+})
+
+const vanGogh = painting(101, {
+  title: 'Adeline Ravoux',
+  creators: [{ description: 'Vincent van Gogh (Dutch, 1853–1890)' }],
+})
+const vanDyck = painting(102, {
+  title: 'A Genoese Lady with Her Child',
+  creators: [{ description: 'Anthony van Dyck (Flemish, 1599–1641)' }],
+})
+
+async function renderCatalog() {
+  fetchMock.mockResolvedValueOnce(apiResponse([painting(1)]))
+  render(<App />)
+  await screen.findByText('Painting 1')
+  return screen.getByPlaceholderText('Search by title or artist')
+}
+
+function requestUrl(call: number) {
+  return new URL(String(fetchMock.mock.calls[call][0]))
+}
+
+test('searches the API with a clean query and shows only matching cards', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh, vanDyck]))
+
+  await userEvent.type(input, '  van   gogh {Enter}')
+
+  expect(await screen.findByText('Adeline Ravoux')).toBeVisible()
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
+  expect(input).toHaveValue('van gogh')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  const { searchParams } = requestUrl(1)
+  expect(searchParams.get('q')).toBe('van gogh')
+  expect(searchParams.get('type')).toBe('Painting')
+  expect(searchParams.get('has_image')).toBe('1')
+  expect(searchParams.get('limit')).toBe('100')
+})
+
+test.each([
+  ['a title', 'genoese LADY', 1],
+  ['accented text', 'Adéline', 1],
+  ['title and artist together', 'ravoux vincent', 1],
+  ['the start of a word', 'rav', 1],
+  ['the middle of a word', 'avoux', 0],
+  ['punctuation only', '!!!', 0],
+])('matches %s with the Search button', async (_, query, count) => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh, vanDyck]))
+
+  await userEvent.type(input, query)
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+
+  await waitFor(() =>
+    expect(screen.queryByText('Painting 1')).not.toBeInTheDocument(),
+  )
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('status', { name: 'Loading paintings' }),
+    ).not.toBeInTheDocument(),
+  )
+  expect(screen.queryAllByRole('listitem')).toHaveLength(count)
+})
+
+test('does not send an empty query', async () => {
+  const input = await renderCatalog()
+  const button = screen.getByRole('button', { name: 'Search' })
+  expect(button).toBeDisabled()
+
+  await userEvent.type(input, '   {Enter}')
+  fireEvent.submit(screen.getByRole('search'))
+
+  expect(button).toBeDisabled()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(screen.getByText('Painting 1')).toBeVisible()
+})
+
+test('says when nothing is found, then restores the catalog without a request', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([]))
+  await userEvent.type(input, 'zzz{Enter}')
+  expect(await screen.findByText('No paintings found for “zzz”')).toBeVisible()
+  expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+
+  await userEvent.clear(input)
+
+  expect(screen.getByText('Painting 1')).toBeVisible()
+  expect(screen.queryByText(/No paintings found/)).not.toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test('clearing the field cancels a search in progress', async () => {
+  const input = await renderCatalog()
+  let resolve!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)))
+  await userEvent.type(input, 'gogh{Enter}')
+  expect(screen.getByRole('status', { name: 'Loading paintings' })).toBeVisible()
+
+  await userEvent.clear(input)
+  expect(fetchMock.mock.calls[1][1]?.signal?.aborted).toBe(true)
+  await act(async () => resolve(apiResponse([vanGogh])))
+
+  expect(screen.getByText('Painting 1')).toBeVisible()
+  expect(screen.queryByText('Adeline Ravoux')).not.toBeInTheDocument()
+})
+
+test('a new search replaces the one in progress', async () => {
+  const input = await renderCatalog()
+  let resolve!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh, vanDyck]))
+  await userEvent.type(input, 'van{Enter}')
+  await userEvent.type(input, ' dyck{Enter}')
+  expect(await screen.findByText('A Genoese Lady with Her Child')).toBeVisible()
+
+  await act(async () => resolve(apiResponse([vanGogh, vanDyck])))
+
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
+})
+
+test('Try again repeats a failed search', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  await userEvent.type(input, 'gogh{Enter}')
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+
+  expect(await screen.findByText('Adeline Ravoux')).toBeVisible()
+  expect(requestUrl(2).searchParams.get('q')).toBe('gogh')
+})
+
+test.each([
+  [20, false],
+  [21, true],
+])('shows at most twenty of %i matches', async (count, hasNote) => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(
+    apiResponse(Array.from({ length: count }, (_, i) => painting(i + 200))),
+  )
+  await userEvent.type(input, 'painting{Enter}')
+
+  expect(await screen.findByText('Painting 200')).toBeVisible()
+  expect(screen.getAllByRole('listitem')).toHaveLength(20)
+  expect(screen.queryAllByText('Showing the first 20 matches')).toHaveLength(
+    hasNote ? 1 : 0,
+  )
+})
+
+test.each(['art', 'unknown', 'title'])(
+  'does not match the fallback texts for missing data: %s',
+  async (query) => {
+    const input = await renderCatalog()
+    fetchMock.mockResolvedValueOnce(
+      apiResponse([painting(300, { title: null, creators: [] })]),
+    )
+    await userEvent.type(input, `${query}{Enter}`)
+
+    expect(
+      await screen.findByText(`No paintings found for “${query}”`),
+    ).toBeVisible()
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
+  },
+)
+
+test.each([
+  ['okeeffe', 'Georgia O\'Keeffe'],
+  ['o\'keeffe', 'Georgia O’Keeffe'],
+  ['o’keeffe', 'Georgia O\'Keeffe'],
+  ['keeffe', 'Georgia O\'Keeffe'],
+  ['abd', 'ʿAbd al-Samad'],
+  ['kobke', 'Christen Købke'],
+  ['KØBKE', 'Christen Købke'],
+  ['wladyslaw', 'Władysław Podkowiński'],
+  ['aelst', 'Willem van Ælst'],
+  ['grossmann', 'Rudolf Großmann'],
+])('"%s" finds %s and keeps the name on the card', async (query, artist) => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(
+    apiResponse([painting(300, { creators: [{ description: artist }] })]),
+  )
+  await userEvent.type(input, `${query}{Enter}`)
+
+  expect(await screen.findByText(artist)).toBeVisible()
+})
+
+test('does not claim that nothing exists when the search is incomplete', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh], 2147))
+  await userEvent.type(input, 'paper{Enter}')
+
+  expect(
+    await screen.findByText('No matches for “paper” in the first 100 results'),
+  ).toBeVisible()
+  expect(screen.getByText(/some matches may be missing/)).toBeVisible()
+  expect(screen.queryByText(/No paintings found/)).not.toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test.each([
+  [1, false],
+  [2, true],
+])('with %i API results, warns about missing matches: %s', async (total, warns) => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh], total))
+  await userEvent.type(input, 'gogh{Enter}')
+
+  expect(await screen.findByText('Adeline Ravoux')).toBeVisible()
+  expect(screen.queryAllByText(/some matches may be missing/)).toHaveLength(
+    warns ? 1 : 0,
+  )
 })
