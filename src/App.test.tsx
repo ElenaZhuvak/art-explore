@@ -1,4 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, test, vi } from 'vitest'
 import App from './App'
@@ -457,4 +464,158 @@ test('switches the theme when storage is blocked', async () => {
   expect(setItem).toHaveBeenCalled()
   expect(document.documentElement).toHaveClass('dark')
   expect(themeButton('Dark theme')).toHaveAttribute('aria-pressed', 'true')
+})
+
+const detailed = painting(1, {
+  description: 'First <em>Water Lilies</em> &amp; more.<br><br>Second <a href="https://x.test">link</a>.',
+  technique: 'oil on canvas',
+  did_you_know: 'A <em>curious</em> fact.',
+})
+
+async function openDetails(item: unknown) {
+  fetchMock.mockResolvedValueOnce(apiResponse([item]))
+  render(<App />)
+  await userEvent.click(await screen.findByRole('button', { name: 'Painting 1' }))
+  return screen.getByRole('dialog', { name: 'Painting 1' })
+}
+
+test('requests the fields for the details together with the list', async () => {
+  await renderCatalog()
+
+  expect(requestUrl(0).searchParams.get('fields')?.split(',')).toEqual(
+    expect.arrayContaining(['description', 'technique', 'did_you_know']),
+  )
+})
+
+test('opens the details of a painting without a new request', async () => {
+  const dialog = await openDetails(detailed)
+
+  const details = within(dialog)
+  expect(details.getByAltText('Painting 1')).toHaveAttribute(
+    'src',
+    'https://cdn.test/1.jpg',
+  )
+  expect(details.getByText('Artist 1')).toBeVisible()
+  expect(details.getByText('1801')).toBeVisible()
+  expect(details.getByText('oil on canvas')).toBeVisible()
+  expect(details.getByText('Did you know?')).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+test('shows museum HTML as paragraphs and italics only', async () => {
+  const dialog = await openDetails(detailed)
+
+  const paragraphs = [...dialog.querySelectorAll('dd p')]
+  expect(paragraphs.map((p) => p.textContent)).toEqual([
+    'First Water Lilies & more.',
+    'Second link.',
+    'A curious fact.',
+  ])
+  expect(within(dialog).getByText('Water Lilies').tagName).toBe('EM')
+  expect(within(dialog).queryByRole('link')).not.toBeInTheDocument()
+})
+
+test.each([
+  ['null', null],
+  ['undefined', undefined],
+  ['an empty string', ''],
+  ['blank HTML', ' <br>&nbsp; '],
+])('leaves no empty details when the API sends %s', async (_, value) => {
+  const dialog = await openDetails(
+    painting(1, { description: value, technique: value, did_you_know: value }),
+  )
+
+  const details = within(dialog)
+  expect(details.getByText('No description available')).toBeVisible()
+  expect(details.getByText('Technique not specified')).toBeVisible()
+  expect(details.queryByText('Did you know?')).not.toBeInTheDocument()
+  expect(dialog).not.toHaveTextContent(/undefined|null/)
+})
+
+test('shows a placeholder in the details when the image fails', async () => {
+  const dialog = await openDetails(detailed)
+
+  fireEvent.error(within(dialog).getByAltText('Painting 1'))
+
+  expect(within(dialog).getByText('Image unavailable')).toBeVisible()
+})
+
+test.each([
+  ['the close button', () => userEvent.click(screen.getByRole('button', { name: 'Close' }))],
+  ['Escape', () => userEvent.keyboard('{Escape}')],
+  [
+    'a click outside',
+    () =>
+      userEvent.click(document.querySelector('[data-slot="dialog-overlay"]')!),
+  ],
+])('closes the details with %s and keeps the search', async (_, close) => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  await userEvent.type(input, 'gogh{Enter}')
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Adeline Ravoux' }),
+  )
+  expect(screen.getByRole('dialog')).toBeVisible()
+
+  await close()
+
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+  )
+  expect(screen.getByText('Adeline Ravoux')).toBeVisible()
+  expect(input).toHaveValue('gogh')
+  await userEvent.clear(input)
+  expect(screen.getByText('Painting 1')).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test.each(['{Enter}', ' '])(
+  'opens the details with the key "%s" and returns the focus',
+  async (key) => {
+    await renderCatalog()
+    const card = screen.getByRole('button', { name: 'Painting 1' })
+    card.focus()
+
+    await userEvent.keyboard(key)
+    expect(screen.getByRole('dialog')).toBeVisible()
+    await userEvent.keyboard('{Escape}')
+
+    await waitFor(() => expect(card).toHaveFocus())
+  },
+)
+
+test('lets the keyboard reach the text of the details', async () => {
+  const dialog = await openDetails(detailed)
+  const text = within(dialog).getByRole('region', { name: 'Painting details' })
+  const closeButton = within(dialog).getByRole('button', { name: 'Close' })
+
+  expect(text).toContainElement(within(dialog).getByText('oil on canvas'))
+  expect(text).toHaveFocus()
+  await userEvent.tab()
+  expect(closeButton).toHaveFocus()
+  await userEvent.tab()
+  expect(text).toHaveFocus()
+})
+
+// jsdom has no layout, so this checks the class only, not the real margin.
+test('keeps the side margin of the details on tablets', async () => {
+  const dialog = await openDetails(detailed)
+
+  const widths = [...dialog.classList].filter((name) => name.includes('max-w-'))
+  expect(widths.length).toBeGreaterThan(0)
+  widths.forEach((name) => expect(name).toContain('calc(100%-2rem)'))
+})
+
+test('does not scroll the page when the details return the focus', async () => {
+  await openDetails(detailed)
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+
+  await userEvent.keyboard('{Escape}')
+
+  const card = screen.getByRole('button', { name: 'Painting 1' })
+  await waitFor(() => expect(card).toHaveFocus())
+  const cardCalls = focus.mock.calls.filter(
+    (_, index) => focus.mock.contexts[index] === card,
+  )
+  expect(cardCalls).toEqual([[{ preventScroll: true }]])
 })
