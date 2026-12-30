@@ -11,12 +11,24 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import App from './App'
 
 const fetchMock = vi.fn<typeof fetch>()
+const scrollMock = vi.fn<Element['scrollIntoView']>()
 
 beforeEach(() => {
   localStorage.clear()
   document.documentElement.classList.remove('dark')
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
+  // jsdom has no layout, so it does not provide these.
+  vi.stubGlobal('matchMedia', () => ({ matches: false }))
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  )
+  Element.prototype.scrollIntoView = scrollMock
+  scrollMock.mockReset()
 })
 
 function painting(id: number, overrides = {}) {
@@ -328,21 +340,17 @@ test('Try again repeats a failed search', async () => {
   expect(requestUrl(2).searchParams.get('q')).toBe('gogh')
 })
 
-test.each([
-  [20, false],
-  [21, true],
-])('shows at most twenty of %i matches', async (count, hasNote) => {
+test('shows the matches after the first twenty without a new request', async () => {
   const input = await renderCatalog()
-  fetchMock.mockResolvedValueOnce(
-    apiResponse(Array.from({ length: count }, (_, i) => painting(i + 200))),
-  )
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(200, 21)))
   await userEvent.type(input, 'painting{Enter}')
+  expect(await screen.findByText('Showing 20 paintings')).toBeVisible()
 
-  expect(await screen.findByText('Painting 200')).toBeVisible()
-  expect(screen.getAllByRole('listitem')).toHaveLength(20)
-  expect(screen.queryAllByText('Showing the first 20 matches')).toHaveLength(
-    hasNote ? 1 : 0,
-  )
+  await userEvent.click(loadMoreButton()!)
+
+  expect(await screen.findByText('Showing 21 paintings')).toBeVisible()
+  expect(loadMoreButton()).not.toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
 test.each(['art', 'unknown', 'title'])(
@@ -382,31 +390,331 @@ test.each([
   expect(await screen.findByText(artist)).toBeVisible()
 })
 
-test('does not claim that nothing exists when the search is incomplete', async () => {
+test('checks up to 500 results at once and continues from there', async () => {
   const input = await renderCatalog()
-  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh], 2147))
+  mockPages(620, (id) => (id === 555 ? { title: 'Paper Moon' } : {}))
   await userEvent.type(input, 'paper{Enter}')
 
-  expect(
-    await screen.findByText('No matches for “paper” in the first 100 results'),
-  ).toBeVisible()
-  expect(screen.getByText(/some matches may be missing/)).toBeVisible()
+  expect(await screen.findByText('No matches for “paper” yet')).toBeVisible()
+  expect(screen.getByText('Checked 500 of 620 results')).toBeVisible()
   expect(screen.queryByText(/No paintings found/)).not.toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledTimes(6)
+
+  await userEvent.click(loadMoreButton()!)
+
+  expect(await screen.findByText('Paper Moon')).toBeVisible()
+  expect(screen.getByText('Showing 1 painting')).toBeVisible()
+  expect(screen.queryByText(/^Checked/)).not.toBeInTheDocument()
+  expect(loadMoreButton()).not.toBeInTheDocument()
+  expect(skips()).toEqual([0, 0, 100, 200, 300, 400, 500, 600])
+})
+
+test('continues a failed search from the failed request', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(
+    apiResponse([vanGogh, ...paintings(200, 99)], 101),
+  )
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanDyck], 101))
+  await userEvent.type(input, 'van{Enter}')
+
+  const retry = await screen.findByRole('button', { name: 'Try again' })
+  expect(screen.getByText('Adeline Ravoux')).toBeVisible()
+  expect(screen.getByText('Showing 1 painting')).toBeVisible()
+  await userEvent.click(retry)
+
+  expect(await screen.findByText('Showing 2 paintings')).toBeVisible()
+  expect(screen.getByText('Adeline Ravoux')).toBeVisible()
+  expect(screen.getByText('A Genoese Lady with Her Child')).toBeVisible()
+  expect(skips()).toEqual([0, 0, 100, 100])
+})
+
+test('shows the matches found before Load more fails, without scrolling', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(
+    apiResponse([...paintings(200, 25), ...others(300, 75)], 300),
+  )
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  await userEvent.type(input, 'painting{Enter}')
+  await screen.findByText('Showing 20 paintings')
+
+  await userEvent.click(loadMoreButton()!)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'We couldn’t load more paintings',
+  )
+  expect(screen.getByText('Showing 25 paintings')).toBeVisible()
+  expect(screen.getByText('Painting 224')).toBeVisible()
+  expect(scrollMock).not.toHaveBeenCalled()
+})
+
+function others(firstId: number, count: number) {
+  return paintings(firstId, count).map((item) => ({ ...item, title: 'Other' }))
+}
+
+function paintings(firstId: number, count: number) {
+  return Array.from({ length: count }, (_, i) => painting(firstId + i))
+}
+
+function loadMoreButton() {
+  return screen.queryByRole('button', { name: 'Load more' })
+}
+
+function skips() {
+  return fetchMock.mock.calls.map((_, call) =>
+    Number(requestUrl(call).searchParams.get('skip')),
+  )
+}
+
+/** Answers like the API, with paintings numbered from 1 to total. */
+function mockPages(total: number, overrides: (id: number) => object = () => ({})) {
+  fetchMock.mockImplementation(async (url) => {
+    const { searchParams } = new URL(String(url))
+    const skip = Number(searchParams.get('skip'))
+    const count = Math.min(Number(searchParams.get('limit')), total - skip)
+    return apiResponse(
+      Array.from({ length: count }, (_, i) =>
+        painting(skip + i + 1, overrides(skip + i + 1)),
+      ),
+      total,
+    )
+  })
+}
+
+test('Load more adds cards below the old ones until none are left', async () => {
+  mockPages(45)
+  render(<App />)
+  expect(await screen.findByText('Showing 20 paintings')).toBeVisible()
+  const firstCard = screen.getByText('Painting 1')
+
+  await userEvent.click(loadMoreButton()!)
+  expect(await screen.findByText('Showing 40 paintings')).toBeVisible()
+  await userEvent.click(loadMoreButton()!)
+  expect(await screen.findByText('Showing 45 paintings')).toBeVisible()
+
+  expect(screen.getByText('Painting 1')).toBe(firstCard)
+  expect(
+    screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent),
+  ).toEqual(paintings(1, 45).map(({ title }) => title))
+  expect(loadMoreButton()).not.toBeInTheDocument()
+  expect(skips()).toEqual([0, 20, 40])
+})
+
+test('leaves out paintings that the API repeats', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 22))
+  fetchMock.mockResolvedValueOnce(apiResponse([painting(20), painting(21)], 22))
+  render(<App />)
+  await screen.findByText('Painting 1')
+
+  await userEvent.click(loadMoreButton()!)
+
+  expect(await screen.findByText('Showing 21 paintings')).toBeVisible()
+  expect(screen.getAllByText('Painting 20')).toHaveLength(1)
+})
+
+test('stops when the API sends an empty page', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 99))
+  fetchMock.mockResolvedValueOnce(apiResponse([], 99))
+  render(<App />)
+  await screen.findByText('Painting 1')
+
+  await userEvent.click(loadMoreButton()!)
+
+  await waitFor(() => expect(loadMoreButton()).not.toBeInTheDocument())
+  expect(screen.getByText('Showing 20 paintings')).toBeVisible()
+  expect(scrollMock).not.toHaveBeenCalled()
+})
+
+test('shows skeletons under the cards and ignores clicks while loading', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 40))
+  let resolve!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)))
+  render(<App />)
+  const lastCard = await screen.findByText('Painting 20')
+
+  await userEvent.click(loadMoreButton()!)
+  await userEvent.click(loadMoreButton()!)
+
+  const skeleton = screen.getByRole('status', { name: 'Loading paintings' })
+  expect(
+    lastCard.compareDocumentPosition(skeleton) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy()
   expect(fetchMock).toHaveBeenCalledTimes(2)
+  await act(async () => resolve(apiResponse(paintings(21, 20), 40)))
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  expect(screen.getByText('Showing 40 paintings')).toBeVisible()
+})
+
+test('keeps the cards when Load more fails and recovers with Try again', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 40))
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(21, 20), 40))
+  render(<App />)
+  await screen.findByText('Painting 1')
+
+  await userEvent.click(loadMoreButton()!)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'We couldn’t load more paintings',
+  )
+  expect(screen.getAllByRole('listitem')).toHaveLength(20)
+  expect(loadMoreButton()).not.toBeInTheDocument()
+
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+  expect(await screen.findByText('Showing 40 paintings')).toBeVisible()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(skips()).toEqual([0, 20, 20])
 })
 
 test.each([
-  [1, false],
-  [2, true],
-])('with %i API results, warns about missing matches: %s', async (total, warns) => {
-  const input = await renderCatalog()
-  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh], total))
-  await userEvent.type(input, 'gogh{Enter}')
+  [false, 'smooth'],
+  [true, 'auto'],
+])('reveals the new cards, reduced motion: %s', async (matches, behavior) => {
+  vi.stubGlobal('matchMedia', () => ({ matches }))
+  mockPages(40)
+  render(<App />)
+  await screen.findByText('Painting 1')
+  expect(scrollMock).not.toHaveBeenCalled()
 
-  expect(await screen.findByText('Adeline Ravoux')).toBeVisible()
-  expect(screen.queryAllByText(/some matches may be missing/)).toHaveLength(
-    warns ? 1 : 0,
+  await userEvent.click(loadMoreButton()!)
+
+  const newCard = await screen.findByRole('button', { name: 'Painting 21' })
+  // The scroll starts just after the cards appear.
+  await waitFor(() =>
+    expect(scrollMock.mock.calls).toEqual([[{ behavior, block: 'start' }]]),
   )
+  expect(scrollMock.mock.contexts[0]).toBe(newCard.closest('li'))
+  expect(newCard).toHaveFocus()
+})
+
+test('puts new cards under the shortest column and leaves the old ones', async () => {
+  const heights = [100, 300, 50, 80]
+  // Two columns of 300 px. jsdom has no styles, so there is no gap here.
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(
+    function (this: Element) {
+      const index = [...(this.parentElement?.children ?? [])].indexOf(this)
+      return this.tagName === 'UL'
+        ? new DOMRect(0, 0, 600, 0)
+        : new DOMRect(0, 0, 300, heights[index] ?? 10)
+    },
+  )
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 2), 4))
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(3, 2), 4))
+  render(<App />)
+  await screen.findByText('Painting 1')
+  const positions = () =>
+    screen
+      .getAllByRole('listitem')
+      .map(({ style }) => `${style.left} ${style.top}`)
+  expect(positions()).toEqual(['0px 0px', '300px 0px'])
+
+  await userEvent.click(loadMoreButton()!)
+  await screen.findByText('Painting 4')
+
+  expect(positions()).toEqual([
+    '0px 0px',
+    '300px 0px',
+    '0px 100px',
+    '0px 150px',
+  ])
+  expect(screen.getByRole('list').style.height).toBe('300px')
+})
+
+// Some touch browsers keep the focus in the field when a button is tapped.
+// fireEvent.click does not move the focus either.
+test('reveals the new cards when the tap leaves the focus in the field', async () => {
+  mockPages(40)
+  render(<App />)
+  await screen.findByText('Painting 1')
+  screen.getByRole('searchbox').focus()
+
+  fireEvent.click(loadMoreButton()!)
+
+  const newCard = await screen.findByRole('button', { name: 'Painting 21' })
+  // The scroll starts just after the cards appear.
+  await waitFor(() => expect(scrollMock).toHaveBeenCalledTimes(1))
+  expect(newCard).toHaveFocus()
+})
+
+test('does not scroll away from someone who is typing', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 40))
+  let resolve!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)))
+  render(<App />)
+  await screen.findByText('Painting 1')
+  await userEvent.click(loadMoreButton()!)
+  const input = screen.getByRole('searchbox')
+  await userEvent.type(input, 'go')
+
+  await act(async () => resolve(apiResponse(paintings(21, 20), 40)))
+
+  expect(screen.getByText('Showing 40 paintings')).toBeVisible()
+  expect(scrollMock).not.toHaveBeenCalled()
+  expect(input).toHaveFocus()
+})
+
+test('a new search drops the results of the previous one', async () => {
+  const input = await renderCatalog()
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(200, 21)))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  await userEvent.type(input, 'painting{Enter}')
+  await screen.findByText('Showing 20 paintings')
+  await userEvent.click(loadMoreButton()!)
+  await screen.findByText('Showing 21 paintings')
+  scrollMock.mockClear()
+
+  fireEvent.change(input, { target: { value: 'gogh' } })
+  fireEvent.submit(screen.getByRole('search'))
+
+  expect(await screen.findByText('Showing 1 painting')).toBeVisible()
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
+  expect(skips()).toEqual([0, 0, 0])
+  expect(scrollMock).not.toHaveBeenCalled()
+})
+
+test('clearing the search restores the whole loaded catalog', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 60))
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(21, 20), 60))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  render(<App />)
+  await screen.findByText('Painting 1')
+  await userEvent.click(loadMoreButton()!)
+  await screen.findByText('Showing 40 paintings')
+  scrollMock.mockClear()
+  const input = screen.getByRole('searchbox')
+  await userEvent.type(input, 'gogh{Enter}')
+  await screen.findByText('Adeline Ravoux')
+
+  await userEvent.clear(input)
+
+  expect(screen.getByText('Showing 40 paintings')).toBeVisible()
+  expect(screen.getByText('Painting 40')).toBeVisible()
+  expect(loadMoreButton()).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(scrollMock).not.toHaveBeenCalled()
+})
+
+test('the catalog finishes loading in the background during a search', async () => {
+  fetchMock.mockResolvedValueOnce(apiResponse(paintings(1, 20), 40))
+  let resolve!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  render(<App />)
+  await screen.findByText('Painting 1')
+  await userEvent.click(loadMoreButton()!)
+  const input = screen.getByRole('searchbox')
+  await userEvent.type(input, 'gogh{Enter}')
+  await screen.findByText('Adeline Ravoux')
+
+  await act(async () => resolve(apiResponse(paintings(21, 20), 40)))
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
+  await userEvent.clear(input)
+
+  expect(screen.getByText('Showing 40 paintings')).toBeVisible()
+  expect(scrollMock).not.toHaveBeenCalled()
+  expect(fetchMock).toHaveBeenCalledTimes(3)
 })
 
 function themeButton(name: 'Light theme' | 'Dark theme') {
