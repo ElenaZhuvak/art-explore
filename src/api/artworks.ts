@@ -20,6 +20,11 @@ interface ApiArtwork {
   images: {
     web?: { url: string; width: string; height: string }
   } | null
+  /** May contain HTML, such as <br> and <em>. */
+  description: string | null
+  technique: string | null
+  /** May contain HTML, such as <br> and <em>. */
+  did_you_know: string | null
 }
 
 export interface Artwork {
@@ -30,6 +35,11 @@ export interface Artwork {
   imageUrl: string | null
   /** Width divided by height, when the API knows the image size. */
   aspectRatio: number | null
+  /** Museum HTML. Show it with RichText. */
+  description: string | null
+  technique: string | null
+  /** Museum HTML. Show it with RichText. */
+  funFact: string | null
 }
 
 export interface PaintingsResult {
@@ -53,6 +63,11 @@ function formatArtists(creators: ApiCreator[]): string {
     }, '')
 }
 
+/** Returns null for text that would look empty on the page. */
+function textOrNull(html: string | null | undefined): string | null {
+  return html?.replace(/<[^>]*>|&nbsp;/g, '').trim() ? html : null
+}
+
 function toArtwork(item: ApiArtwork): Artwork {
   const image = item.images?.web
 
@@ -64,6 +79,9 @@ function toArtwork(item: ApiArtwork): Artwork {
     imageUrl: image?.url || null,
     // The API sends image sizes as strings.
     aspectRatio: Number(image?.width) / Number(image?.height) || null,
+    description: textOrNull(item.description),
+    technique: textOrNull(item.technique),
+    funFact: textOrNull(item.did_you_know),
   }
 }
 
@@ -126,7 +144,8 @@ export async function fetchPaintings(
     type: 'Painting',
     has_image: '1',
     limit: String(query ? SEARCH_LIMIT : PAGE_SIZE),
-    fields: 'id,title,creators,creation_date,images',
+    fields:
+      'id,title,creators,creation_date,images,description,technique,did_you_know',
   })
   if (query) params.set('q', query)
   const response = await fetch(`${ARTWORKS_URL}?${params}`, {

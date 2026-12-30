@@ -1,20 +1,29 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { ImageOff } from 'lucide-react'
 import type { Artwork } from '@/api/artworks'
+import { ArtworkDetails } from '@/components/ArtworkDetails'
 import {
   Card,
   CardContent,
   CardDescription,
   CardTitle,
 } from '@/components/ui/card'
+import { Dialog, DialogTrigger } from '@/components/ui/dialog'
 
 const DEFAULT_ASPECT_RATIO = 4 / 5
 
 export function ArtworkCard({ artwork }: { artwork: Artwork }) {
   const [imageFailed, setImageFailed] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+
+  // The title can be off screen, and a plain focus would scroll the page to it.
+  function returnFocus(event: Event) {
+    event.preventDefault()
+    triggerRef.current?.focus({ preventScroll: true })
+  }
 
   return (
-    <Card className="gap-0 rounded-sm p-3 shadow-sm transition-shadow duration-300 hover:shadow-lg">
+    <Card className="relative gap-0 rounded-sm p-3 shadow-sm transition-shadow duration-300 hover:shadow-lg">
       {artwork.imageUrl && !imageFailed ? (
         // The wrapper keeps Card from removing the padding above a direct child image.
         <div>
@@ -38,7 +47,21 @@ export function ArtworkCard({ artwork }: { artwork: Artwork }) {
       )}
       <CardContent className="px-1 pt-4 pb-2">
         <CardTitle role="heading" aria-level={2} className="text-lg">
-          {artwork.title}
+          <Dialog>
+            {/* The ::after layer makes the whole card clickable. */}
+            <DialogTrigger
+              ref={triggerRef}
+              className="cursor-pointer text-left outline-none after:absolute after:inset-0 after:rounded-sm focus-visible:after:ring-3 focus-visible:after:ring-ring focus-visible:after:ring-inset"
+            >
+              {artwork.title}
+            </DialogTrigger>
+            <ArtworkDetails
+              artwork={artwork}
+              imageFailed={imageFailed}
+              onImageError={() => setImageFailed(true)}
+              onCloseAutoFocus={returnFocus}
+            />
+          </Dialog>
         </CardTitle>
         <CardDescription className="mt-2">{artwork.artist}</CardDescription>
         <p className="mt-1 text-xs tracking-wide text-gold">{artwork.date}</p>
