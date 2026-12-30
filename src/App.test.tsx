@@ -6,6 +6,8 @@ import App from './App'
 const fetchMock = vi.fn<typeof fetch>()
 
 beforeEach(() => {
+  localStorage.clear()
+  document.documentElement.classList.remove('dark')
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
 })
@@ -398,4 +400,61 @@ test.each([
   expect(screen.queryAllByText(/some matches may be missing/)).toHaveLength(
     warns ? 1 : 0,
   )
+})
+
+function themeButton(name: 'Light theme' | 'Dark theme') {
+  return screen.getByRole('button', { name })
+}
+
+test('switches the theme both ways and saves the choice', async () => {
+  await renderCatalog()
+  expect(themeButton('Light theme')).toHaveAttribute('aria-pressed', 'true')
+
+  await userEvent.click(themeButton('Dark theme'))
+
+  expect(document.documentElement).toHaveClass('dark')
+  expect(themeButton('Dark theme')).toHaveAttribute('aria-pressed', 'true')
+  expect(themeButton('Light theme')).toHaveAttribute('aria-pressed', 'false')
+  expect(localStorage.getItem('theme')).toBe('dark')
+
+  await userEvent.click(themeButton('Light theme'))
+
+  expect(document.documentElement).not.toHaveClass('dark')
+  expect(themeButton('Light theme')).toHaveAttribute('aria-pressed', 'true')
+  expect(localStorage.getItem('theme')).toBe('light')
+})
+
+test('starts with the theme that is already on the page', async () => {
+  document.documentElement.classList.add('dark')
+  await renderCatalog()
+
+  expect(themeButton('Dark theme')).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('keeps the theme after a search and the search after a theme change', async () => {
+  const input = await renderCatalog()
+  await userEvent.click(themeButton('Dark theme'))
+  fetchMock.mockResolvedValueOnce(apiResponse([vanGogh]))
+  await userEvent.type(input, 'gogh{Enter}')
+  expect(await screen.findByText('Adeline Ravoux')).toBeVisible()
+  expect(document.documentElement).toHaveClass('dark')
+
+  await userEvent.click(themeButton('Light theme'))
+
+  expect(screen.getByText('Adeline Ravoux')).toBeVisible()
+  expect(input).toHaveValue('gogh')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test('switches the theme when storage is blocked', async () => {
+  const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Blocked', 'SecurityError')
+  })
+  await renderCatalog()
+
+  await userEvent.click(themeButton('Dark theme'))
+
+  expect(setItem).toHaveBeenCalled()
+  expect(document.documentElement).toHaveClass('dark')
+  expect(themeButton('Dark theme')).toHaveAttribute('aria-pressed', 'true')
 })

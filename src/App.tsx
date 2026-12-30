@@ -7,6 +7,7 @@ import {
 } from '@/api/artworks'
 import { ArtworkGrid, ArtworkGridSkeleton } from '@/components/ArtworkGrid'
 import { SearchForm } from '@/components/SearchForm'
+import { ThemeToggle } from '@/components/ThemeToggle'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 
@@ -67,6 +68,7 @@ export default function App() {
 
   return (
     <div className="mx-auto max-w-7xl px-5 py-12 sm:px-8 sm:py-16">
+      <ThemeToggle />
       <header className="mb-12 text-center">
         <p className="text-xs tracking-[0.25em] text-gold uppercase">
           Cleveland Museum of Art
