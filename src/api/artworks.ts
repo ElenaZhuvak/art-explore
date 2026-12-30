@@ -1,9 +1,11 @@
 const ARTWORKS_URL = 'https://openaccess-api.clevelandart.org/api/artworks/'
 const REQUEST_TIMEOUT_MS = 60_000
-/** The most cards to show at once. */
-export const PAGE_SIZE = 20
+/** The most cards to add at once. */
+const PAGE_SIZE = 20
 // The API also searches descriptions, so ask for extra results to filter.
-export const SEARCH_LIMIT = 100
+const SEARCH_LIMIT = 100
+/** Keeps a search with few matches from checking everything at once. */
+const MAX_SEARCH_REQUESTS = 5
 
 interface ApiCreator {
   /** For example "workshop of", or "and" to link to the previous creator. */
@@ -42,10 +44,27 @@ export interface Artwork {
   funFact: string | null
 }
 
-export interface PaintingsResult {
-  artworks: Artwork[]
-  /** False when a search has more API results than one request can check. */
-  isComplete: boolean
+/** The paintings loaded so far, and where to continue. */
+export interface PaintingList {
+  /** The cards to show, one group for each load. */
+  batches: Artwork[][]
+  /** Matches that are already found but wait for the next load. */
+  pending: Artwork[]
+  /** How many API results are already checked. */
+  checked: number
+  /** How many results the API has. Infinity before the first response. */
+  total: number
+}
+
+export const EMPTY_LIST: PaintingList = {
+  batches: [],
+  pending: [],
+  checked: 0,
+  total: Infinity,
+}
+
+export function hasMore(list: PaintingList): boolean {
+  return list.pending.length > 0 || list.checked < list.total
 }
 
 function formatArtists(creators: ApiCreator[]): string {
@@ -131,19 +150,16 @@ function matchesQuery(item: ApiArtwork, query: string): boolean {
   )
 }
 
-/**
- * Loads the first paintings of the catalog. With a query, searches the whole
- * collection instead and returns the matches among the first API results,
- * possibly none.
- */
-export async function fetchPaintings(
+async function fetchResults(
   signal: AbortSignal,
+  skip: number,
   query?: string,
-): Promise<PaintingsResult> {
+): Promise<{ data: ApiArtwork[]; total: number }> {
   const params = new URLSearchParams({
     type: 'Painting',
     has_image: '1',
     limit: String(query ? SEARCH_LIMIT : PAGE_SIZE),
+    skip: String(skip),
     fields:
       'id,title,creators,creation_date,images,description,technique,did_you_know',
   })
@@ -159,14 +175,61 @@ export async function fetchPaintings(
     info: { total: number }
     data: ApiArtwork[]
   }
-  if (query) {
-    return {
-      artworks: data.filter((item) => matchesQuery(item, query)).map(toArtwork),
-      isComplete: info.total <= data.length,
-    }
-  }
-  if (data.length === 0) {
+  if (!query && skip === 0 && data.length === 0) {
     throw new Error('Artworks request returned no paintings')
   }
-  return { artworks: data.map(toArtwork), isComplete: true }
+  return { data, total: info.total }
+}
+
+/**
+ * Adds up to PAGE_SIZE new paintings to the list. With a query, adds matches
+ * from the whole collection, possibly none, and stops after
+ * MAX_SEARCH_REQUESTS. When a request fails, the returned list still has the
+ * matches found before it, and the next call continues from there.
+ */
+export async function loadMore(
+  list: PaintingList,
+  signal: AbortSignal,
+  query?: string,
+): Promise<{ list: PaintingList; failed: boolean }> {
+  const { batches } = list
+  const found = [...list.pending]
+  // The API can repeat a painting on another page.
+  const seenIds = new Set([...batches.flat(), ...found].map(({ id }) => id))
+  let { checked, total } = list
+  const maxRequests = query ? MAX_SEARCH_REQUESTS : 1
+  let failed = false
+
+  try {
+    for (
+      let request = 0;
+      request < maxRequests && found.length < PAGE_SIZE && checked < total;
+      request++
+    ) {
+      const results = await fetchResults(signal, checked, query)
+      for (const item of results.data) {
+        if (seenIds.has(item.id) || (query && !matchesQuery(item, query))) {
+          continue
+        }
+        seenIds.add(item.id)
+        found.push(toArtwork(item))
+      }
+      checked += results.data.length
+      // An empty page means the end, whatever the API says about the total.
+      total = results.data.length > 0 ? results.total : checked
+    }
+  } catch {
+    failed = true
+  }
+
+  const batch = found.slice(0, PAGE_SIZE)
+  return {
+    list: {
+      batches: batch.length > 0 ? [...batches, batch] : batches,
+      pending: found.slice(PAGE_SIZE),
+      checked,
+      total,
+    },
+    failed,
+  }
 }
