@@ -1,5 +1,7 @@
 # Notes
 
+Сайт: https://elenazhuvak.github.io/art-explore/
+
 ## Feature 1
 
 ### Prompt
